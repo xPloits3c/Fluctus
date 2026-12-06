@@ -1,0 +1,47 @@
+{
+  "base_url": "https://tuosito.it",
+  "stages": [
+    {
+      "duration": 15,
+      "target": 10
+    },
+    {
+      "duration": 30,
+      "target": 50
+    },
+    {
+      "duration": 15,
+      "target": 100
+    }
+  ],
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/",
+      "weight": 5,
+      "label": "home"
+    },
+    {
+      "method": "GET",
+      "path": "/api/products",
+      "weight": 3
+    },
+    {
+      "method": "GET",
+      "path": "/search?q=test",
+      "weight": 2
+    },
+    {
+      "method": "POST",
+      "path": "/api/login",
+      "weight": 1,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "user": "demo",
+        "pass": "demo"
+      }
+    }
+  ]
+}
