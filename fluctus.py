@@ -35,6 +35,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
@@ -42,7 +43,7 @@ try:
 except ImportError:
     sys.exit("Manca la dipendenza 'httpx'. Installa con:  pip install httpx")
 
-VERSION = "1.2"
+VERSION = "1.5"
 DEFAULT_AUDIT = "fluctus_audit.jsonl"
 
 # --------------------------------------------------------------------------- #
@@ -86,8 +87,10 @@ class ReqSpec:
 @dataclass
 class Stage:
     duration: float
-    target: int | None = None   # concorrenza (modello closed)
-    rps: float | None = None    # richieste/secondo (modello open)
+    target: int | None = None        # concorrenza finale (modello closed)
+    rps: float | None = None         # richieste/secondo finale (modello open)
+    start_target: int | None = None  # se impostato: rampa lineare di concorrenza
+    start_rps: float | None = None   # se impostato: rampa lineare di rps
 
 
 @dataclass
@@ -106,6 +109,8 @@ class Config:
     insecure: bool = False
     follow_redirects: bool = False
     throttled: int = 0           # richieste non partite per cap in-flight (open)
+    ua_pool: list = field(default_factory=list)
+    accept_pool: list = field(default_factory=list)
     t0: float = 0.0
 
 
@@ -163,6 +168,9 @@ def level_at(stages: list, elapsed: float) -> int:
     acc = 0.0
     for s in stages:
         if elapsed < acc + s.duration:
+            if s.start_target is not None and s.duration > 0:
+                frac = (elapsed - acc) / s.duration
+                return max(1, int(round(s.start_target + (s.target - s.start_target) * frac)))
             return s.target
         acc += s.duration
     return stages[-1].target
@@ -172,9 +180,43 @@ def rate_at(stages: list, elapsed: float) -> float:
     acc = 0.0
     for s in stages:
         if elapsed < acc + s.duration:
+            if s.start_rps is not None and s.duration > 0:
+                frac = (elapsed - acc) / s.duration
+                return s.start_rps + (s.rps - s.start_rps) * frac
             return s.rps
         acc += s.duration
     return stages[-1].rps
+
+
+PROFILES = ["costante", "rampa", "scalini", "spike", "soak"]
+
+
+def _profile_default_dur(profile: str) -> float:
+    return 300.0 if profile == "soak" else 30.0
+
+
+def build_profile(profile: str, model: str, peak, duration: float) -> list:
+    """Genera gli stadi per un profilo di carico (peak = livello di picco)."""
+    peak = max(peak, 1)
+
+    def mk(level, dur, start=None):
+        if model == "open":
+            return Stage(dur, rps=float(level),
+                         start_rps=(float(start) if start is not None else None))
+        return Stage(dur, target=max(1, int(round(level))),
+                     start_target=(max(1, int(round(start))) if start is not None else None))
+
+    if profile in ("costante", "soak"):
+        return [mk(peak, duration)]
+    if profile == "rampa":
+        return [mk(peak, duration, start=max(1, round(peak * 0.05)))]
+    if profile == "scalini":
+        q = duration / 4.0
+        return [mk(peak * 0.25, q), mk(peak * 0.5, q), mk(peak * 0.75, q), mk(peak, q)]
+    if profile == "spike":
+        base = max(1, round(peak * 0.1))
+        return [mk(base, duration * 0.4), mk(peak, duration * 0.2), mk(base, duration * 0.4)]
+    raise ValueError(f"profilo sconosciuto: {profile}")
 
 
 def resolve_model(stages: list) -> str:
@@ -194,9 +236,20 @@ async def do_request(client, cfg: Config, spec: ReqSpec, results: list):
     t_rel = time.perf_counter() - cfg.t0
     t_start = time.perf_counter()
     try:
+        headers = spec.headers
+        need_ua = cfg.ua_pool and not _has_ua(spec.headers)
+        need_accept = cfg.accept_pool and not any(k.lower() == "accept" for k in spec.headers)
+        if need_ua or need_accept:
+            headers = dict(spec.headers)
+            if need_ua:
+                headers["User-Agent"] = random.choice(cfg.ua_pool)
+            if need_accept:
+                for k, v in random.choice(cfg.accept_pool).items():
+                    if not any(h.lower() == k.lower() for h in headers):
+                        headers[k] = v
         r = await client.request(
             spec.method, spec.url,
-            headers=spec.headers or None,
+            headers=headers or None,
             content=spec.body,
         )
         lat = (time.perf_counter() - t_start) * 1000.0
@@ -309,7 +362,7 @@ async def run(cfg: Config):
             await asyncio.gather(*workers)
         elif cfg.model == "open":
             await engine_open(client, cfg, results, picker)
-        elif len(cfg.stages) == 1:
+        elif len(cfg.stages) == 1 and cfg.stages[0].start_target is None and cfg.ramp_up > 0:
             await engine_simple(client, cfg, results, picker)
         else:
             await engine_closed(client, cfg, results, picker)
@@ -943,6 +996,163 @@ EXAMPLE_SCENARIO = {
 
 
 # --------------------------------------------------------------------------- #
+#  User-Agent: pool, rotazione e auto-aggiornamento
+# --------------------------------------------------------------------------- #
+UA_CACHE = Path.home() / ".fluctus" / "useragents.json"
+UA_MAX_AGE_DAYS = 30
+UA_FALLBACK_DATE = "2026-12"
+
+# Pool di fallback curato: sempre disponibile, anche offline.
+UA_FALLBACK = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+]
+
+# Bundle Accept realistici e moderni, ruotati per richiesta insieme agli UA.
+# Niente Accept-Encoding (lo gestisce httpx, che decomprime da solo) ne'
+# Accept-Charset (obsoleto: i browser non lo inviano piu').
+ACCEPT_PROFILES = [
+    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+     "Accept-Language": "en-US,en;q=0.9"},
+    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+     "Accept-Language": "en-US,en;q=0.5"},
+    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+     "Accept-Language": "en-GB,en;q=0.9"},
+    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+     "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7"},
+    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+     "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8"},
+    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8"},
+]
+
+# Sorgenti ufficiali (first-party) per le versioni correnti dei browser.
+UA_SRC_CHROME = "https://versionhistory.googleapis.com/v1/chrome/platforms/win/channels/stable/versions"
+UA_SRC_FIREFOX = "https://product-details.mozilla.org/1.0/firefox_versions.json"
+
+
+def _has_ua(headers: dict) -> bool:
+    return any(k.lower() == "user-agent" for k in headers)
+
+
+def _fetch_browser_versions(timeout: float = 5.0):
+    chrome = firefox = None
+    try:
+        chrome = httpx.get(UA_SRC_CHROME, timeout=timeout).json()["versions"][0]["version"]
+    except Exception:
+        pass
+    try:
+        firefox = httpx.get(UA_SRC_FIREFOX, timeout=timeout).json().get("LATEST_FIREFOX_VERSION")
+    except Exception:
+        pass
+    return chrome, firefox
+
+
+def _refresh_ua_cache(source=None, timeout: float = 5.0):
+    """Aggiorna il pool UA da sorgente ufficiale (o da `source` custom). Best-effort."""
+    uas = []
+    src = "chrome+firefox version API"
+    if source:
+        try:
+            r = httpx.get(source, timeout=timeout)
+            r.raise_for_status()
+            txt = r.text
+            try:
+                parsed = json.loads(txt)
+                uas = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                uas = [l.strip() for l in txt.splitlines()
+                       if l.strip() and not l.startswith(("#", "<"))]
+            uas = [u for u in uas if isinstance(u, str) and u and not u.startswith("<")]
+            src = source
+        except Exception:
+            return None
+    else:
+        chrome, firefox = _fetch_browser_versions(timeout)
+        if not chrome and not firefox:
+            return None
+        if chrome:
+            uas += [
+                f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome} Safari/537.36",
+                f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome} Safari/537.36",
+                f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome} Safari/537.36 Edg/{chrome}",
+                f"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome} Mobile Safari/537.36",
+            ]
+        if firefox:
+            uas += [
+                f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{firefox}) Gecko/20100101 Firefox/{firefox}",
+                f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:{firefox}) Gecko/20100101 Firefox/{firefox}",
+            ]
+        uas += [u for u in UA_FALLBACK if "iPhone" in u][:1]
+
+    uas = list(dict.fromkeys(uas))
+    if not uas:
+        return None
+    data = {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "source": src, "uas": uas}
+    try:
+        UA_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        UA_CACHE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return data
+
+
+def load_ua_pool(mode="rotate", ua_file=None, source=None, auto_update=True, force_update=False):
+    """Ritorna (pool, nota). mode: 'rotate' | 'off' | '<stringa UA fissa>'."""
+    if mode == "off":
+        return [], ""
+    if ua_file:
+        try:
+            with open(ua_file, encoding="utf-8") as f:
+                lines = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+            return (lines or UA_FALLBACK), ("" if lines else "file UA vuoto: uso il pool integrato")
+        except OSError as e:
+            return UA_FALLBACK, f"file UA illeggibile ({e.strerror}): uso il pool integrato"
+    if mode != "rotate":
+        return [mode], ""  # UA fisso
+
+    cache = None
+    if UA_CACHE.exists():
+        try:
+            cache = json.loads(UA_CACHE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cache = None
+    stale = True
+    if cache:
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(cache["updated"])).days
+            stale = age >= UA_MAX_AGE_DAYS
+        except Exception:
+            stale = True
+
+    if auto_update and (force_update or stale):
+        fresh = _refresh_ua_cache(source)
+        if fresh:
+            return fresh["uas"], f"UA aggiornati ({fresh['updated'][:10]}, {len(fresh['uas'])} UA)"
+        if cache and cache.get("uas"):
+            return cache["uas"], f"auto-update UA non riuscito: uso la cache del {cache['updated'][:10]}"
+        return UA_FALLBACK, f"auto-update UA non riuscito: uso il pool integrato ({UA_FALLBACK_DATE})"
+    if cache and cache.get("uas"):
+        return cache["uas"], ""
+    return UA_FALLBACK, (f"pool UA integrato ({UA_FALLBACK_DATE})" if stale else "")
+
+
+def _menu_ua():
+    q = ask("User-Agent: (r)otazione realistica / (f)isso / (o)ff", "r").lower()
+    if q.startswith("f"):
+        return load_ua_pool(ask("Stringa User-Agent", "") or "rotate")
+    if q.startswith("o"):
+        return load_ua_pool("off")
+    return load_ua_pool("rotate")
+
+
+# --------------------------------------------------------------------------- #
 #  Conferma pre-run + esecuzione
 # --------------------------------------------------------------------------- #
 def preview_text(cfg: Config) -> str:
@@ -1038,24 +1248,34 @@ def _ask_save(cfg, summary, tl, hist):
         print(f"  {GREEN}salvato{RESET} -> {p}")
 
 
-def menu_quick():
-    print(f"\n  {BOLD}Test rapido{RESET}")
+def _ask_profile() -> str:
+    print(f"  {DIM}profili: 1 costante · 2 rampa · 3 scalini · 4 spike · 5 soak{RESET}")
+    m = {"1": "costante", "2": "rampa", "3": "scalini", "4": "spike", "5": "soak"}
+    v = ask("Profilo di carico", "1").lower()
+    return m.get(v, v if v in PROFILES else "costante")
+
+
+def menu_single():
+    print(f"\n  {BOLD}Carico su un URL{RESET}")
     url = ask("URL del servizio (es. https://tuosito.it/)")
     if not url:
         print(f"  {RED}URL mancante.{RESET}")
         return
     if "://" not in url:
         url = "http://" + url
-    model = ask("Modello: (c)oncorrenza o (r)ichieste/sec", "c").lower()
-    duration = float(ask("Durata (secondi)", "30") or 30)
+    model = "open" if ask("Modello: (c)oncorrenza o (r)ichieste/sec", "c").lower().startswith("r") else "closed"
+    profile = _ask_profile()
+    dd = _profile_default_dur(profile)
+    dur = float(ask("Durata (secondi)", str(int(dd))) or dd)
     spec = [ReqSpec("GET", url, {}, None, 1.0, f"GET {_path_of(url)}")]
-    if model.startswith("r"):
-        rps = float(ask("Richieste/secondo target", "100") or 100)
-        cfg = _mk_cfg(url, spec, [Stage(duration, rps=rps)], "open")
+    if model == "open":
+        peak = float(ask("Picco richieste/secondo", "100") or 100)
     else:
-        conc = int(ask("Concorrenza (utenti virtuali)", "10") or 10)
-        ramp = float(ask("Ramp-up (secondi, 0=no)", "0") or 0)
-        cfg = _mk_cfg(url, spec, [Stage(duration, target=conc)], "closed", ramp=ramp)
+        peak = int(ask("Picco concorrenza (utenti)", "50") or 50)
+    cfg = _mk_cfg(url, spec, build_profile(profile, model, peak, dur), model)
+    cfg.ua_pool, ua_note = _menu_ua()
+    if ua_note:
+        print(f"  {DIM}{ua_note}{RESET}")
     print()
     out = execute(cfg, audit_path=DEFAULT_AUDIT)
     if out:
@@ -1063,7 +1283,7 @@ def menu_quick():
 
 
 def menu_scenario():
-    print(f"\n  {BOLD}Test da scenario{RESET}")
+    print(f"\n  {BOLD}Scenario avanzato{RESET}")
     path = ask("File scenario JSON", "scenario.json") or "scenario.json"
     try:
         specs, target, stages = load_scenario(path)
@@ -1088,12 +1308,19 @@ def menu_scenario():
             print(f"    {GREY}·{RESET} {lv} per {st.duration:g}s")
         cfg = _mk_cfg(target, specs, stages, model)
     else:
-        model = ask("Nessuno stadio nel file. Modello: (c)oncorrenza o (r)ichieste/sec", "c").lower()
-        duration = float(ask("Durata (secondi)", "30") or 30)
-        if model.startswith("r"):
-            cfg = _mk_cfg(target, specs, [Stage(duration, rps=float(ask("Req/s", "100") or 100))], "open")
+        print(f"  {DIM}Nessuno stadio nel file: scegli un profilo.{RESET}")
+        model = "open" if ask("Modello: (c)oncorrenza o (r)ichieste/sec", "c").lower().startswith("r") else "closed"
+        profile = _ask_profile()
+        dd = _profile_default_dur(profile)
+        dur = float(ask("Durata (secondi)", str(int(dd))) or dd)
+        if model == "open":
+            peak = float(ask("Picco richieste/secondo", "100") or 100)
         else:
-            cfg = _mk_cfg(target, specs, [Stage(duration, target=int(ask("Concorrenza", "20") or 20))], "closed")
+            peak = int(ask("Picco concorrenza (utenti)", "20") or 20)
+        cfg = _mk_cfg(target, specs, build_profile(profile, model, peak, dur), model)
+    cfg.ua_pool, ua_note = _menu_ua()
+    if ua_note:
+        print(f"  {DIM}{ua_note}{RESET}")
     print()
     out = execute(cfg, audit_path=DEFAULT_AUDIT)
     if out:
@@ -1116,7 +1343,15 @@ def menu_info():
   {CYAN}Modelli di carico{RESET}
     closed: N utenti virtuali concorrenti (ognuno invia appena risponde)
     open:   richieste/secondo target (arrival rate), piu' realistico
-    stadi:  gradini livello+durata nello scenario (concorrenza o rps)
+
+  {CYAN}Profili di carico{RESET}
+    costante · rampa · scalini · spike · soak
+    (su un URL con --profile, o a stadi liberi nello scenario)
+
+  {CYAN}User-Agent / header{RESET}
+    rotazione realistica di default (--ua rotate/off/"stringa", --ua-file),
+    auto-update pigro da API ufficiali Chrome/Firefox (--ua-update/--no-ua-update),
+    piu' rotazione Accept/Accept-Language (--accept rotate/off)
 
   {CYAN}Misura{RESET}
     throughput, latenza p50/p90/p95/p99, status code, errori,
@@ -1129,7 +1364,7 @@ def menu_info():
 
   {CYAN}Esempi CLI{RESET}
     python3 fluctus.py https://sito.it/ -c 50 -d 30 --html report.html
-    python3 fluctus.py https://sito.it/ --rps 200 -d 30
+    python3 fluctus.py https://sito.it/ --profile spike -c 100 -d 60
     python3 fluctus.py --scenario scenario.json --max-error-rate 5 --yes
 
   {YELLOW}Usa solo su servizi tuoi o con autorizzazione scritta.{RESET}
@@ -1138,11 +1373,11 @@ def menu_info():
 
 def interactive():
     banner()
-    actions = {"1": menu_quick, "2": menu_scenario, "3": menu_make_scenario, "4": menu_info}
+    actions = {"1": menu_single, "2": menu_scenario, "3": menu_make_scenario, "4": menu_info}
     while True:
         print(f"  {BOLD}Menu{RESET}")
-        print(f"   {CYAN}1{RESET}) Test rapido           {DIM}singolo URL (concorrenza o rps){RESET}")
-        print(f"   {CYAN}2{RESET}) Test da scenario      {DIM}multi-endpoint + stadi{RESET}")
+        print(f"   {CYAN}1{RESET}) Carico su un URL      {DIM}modello + profilo di carico{RESET}")
+        print(f"   {CYAN}2{RESET}) Scenario avanzato     {DIM}multi-endpoint + stadi/profilo{RESET}")
         print(f"   {CYAN}3{RESET}) Crea scenario esempio {DIM}genera scenario.json{RESET}")
         print(f"   {CYAN}4{RESET}) Info")
         print(f"   {CYAN}0{RESET}) Esci")
@@ -1163,13 +1398,15 @@ def interactive():
 # --------------------------------------------------------------------------- #
 def _mk_cfg(target, specs, stages, model, total=None, concurrency=10, ramp=0.0,
             timeout=10.0, max_inflight=1000, max_error_rate=None, max_p95=None,
-            insecure=False, follow=False):
+            insecure=False, follow=False, ua_pool=None, accept_pool=None):
     if stages and total is None:
         concurrency = max([s.target for s in stages if s.target], default=concurrency)
     return Config(
         target=target, specs=specs, stages=stages, model=model, total=total,
         concurrency=concurrency, ramp_up=ramp, timeout=timeout, max_inflight=max_inflight,
         max_error_rate=max_error_rate, max_p95=max_p95, insecure=insecure, follow_redirects=follow,
+        ua_pool=ua_pool or [],
+        accept_pool=(ACCEPT_PROFILES if accept_pool is None else accept_pool),
     )
 
 
@@ -1183,6 +1420,8 @@ def parse_args(argv):
     p.add_argument("--scenario", default=None, help="file JSON di scenario (endpoint + stadi)")
     p.add_argument("-c", "--concurrency", type=int, default=10, help="utenti concorrenti (default 10)")
     p.add_argument("--rps", type=float, default=None, help="modello open: richieste/secondo target")
+    p.add_argument("--profile", choices=["costante", "rampa", "scalini", "spike", "soak"],
+                   default="costante", help="profilo di carico su URL (default costante)")
     g = p.add_mutually_exclusive_group()
     g.add_argument("-d", "--duration", type=float, default=None, help="durata in secondi (default 30 se non usi -n)")
     g.add_argument("-n", "--requests", type=int, default=None, help="numero totale di richieste (modello closed)")
@@ -1190,6 +1429,14 @@ def parse_args(argv):
     p.add_argument("-m", "--method", default="GET", help="metodo HTTP (default GET)")
     p.add_argument("-H", "--header", action="append", default=[], help="header 'Nome: valore' (ripetibile)")
     p.add_argument("--body", default=None, help="corpo della richiesta (stringa)")
+    p.add_argument("--ua", default="rotate",
+                   help="User-Agent: 'rotate' (default), 'off', o una stringa fissa")
+    p.add_argument("--ua-file", default=None, help="file con UA (uno per riga) da ruotare")
+    p.add_argument("--ua-source", default=None, help="URL sorgente UA personalizzata (lista)")
+    p.add_argument("--ua-update", action="store_true", help="forza l'aggiornamento del pool UA")
+    p.add_argument("--no-ua-update", action="store_true", help="disattiva l'auto-aggiornamento UA")
+    p.add_argument("--accept", default="rotate",
+                   help="rotazione header Accept/Accept-Language: 'rotate' (default) o 'off'")
     p.add_argument("--timeout", type=float, default=10.0, help="timeout per richiesta in s (default 10)")
     p.add_argument("--max-inflight", type=int, default=1000, help="cap richieste in volo nel modello open (default 1000)")
     p.add_argument("--max-error-rate", type=float, default=None, help="soglia SLO: %% errori max (exit!=0 se sforata)")
@@ -1248,16 +1495,24 @@ def main(argv=None):
         model, stages, total = "closed", [], args.requests
     elif args.rps is not None:
         model = "open"
-        stages = [Stage(args.duration if args.duration else 30.0, rps=args.rps)]
+        stages = build_profile(args.profile, "open", args.rps,
+                               args.duration or _profile_default_dur(args.profile))
     else:
         model = "closed"
-        stages = [Stage(args.duration if args.duration else 30.0, target=args.concurrency)]
+        stages = build_profile(args.profile, "closed", args.concurrency,
+                               args.duration or _profile_default_dur(args.profile))
 
+    ua_pool, ua_note = load_ua_pool(args.ua, ua_file=args.ua_file, source=args.ua_source,
+                                    auto_update=not args.no_ua_update, force_update=args.ua_update)
+    if ua_note:
+        print(f"  {DIM}{ua_note}{RESET}")
+    accept_pool = [] if args.accept == "off" else ACCEPT_PROFILES
     cfg = _mk_cfg(
         target, specs, stages, model, total=total, concurrency=args.concurrency,
         ramp=args.ramp_up, timeout=args.timeout, max_inflight=args.max_inflight,
         max_error_rate=args.max_error_rate, max_p95=args.max_p95,
-        insecure=args.insecure, follow=args.follow_redirects,
+        insecure=args.insecure, follow=args.follow_redirects, ua_pool=ua_pool,
+        accept_pool=accept_pool,
     )
 
     audit_path = None if args.no_audit else args.audit
