@@ -43,7 +43,7 @@ try:
 except ImportError:
     sys.exit("Manca la dipendenza 'httpx'. Installa con:  pip install httpx")
 
-VERSION = "1.5"
+VERSION = "1.6"
 DEFAULT_AUDIT = "fluctus_audit.jsonl"
 
 # --------------------------------------------------------------------------- #
@@ -107,7 +107,7 @@ class Config:
     max_error_rate: float | None  # soglia SLO (% errori)
     max_p95: float | None         # soglia SLO (ms)
     insecure: bool = False
-    follow_redirects: bool = False
+    follow_redirects: bool = True
     throttled: int = 0           # richieste non partite per cap in-flight (open)
     ua_pool: list = field(default_factory=list)
     accept_pool: list = field(default_factory=list)
@@ -689,10 +689,10 @@ def print_report(s: dict) -> None:
     if s.get("by_endpoint"):
         print("  " + "-" * 58)
         print(f"  {BOLD}Per endpoint{RESET}")
-        print(f"    {'endpoint':<34}{'n':>7}{'fail':>6}{'media':>8}{'p95':>8}")
+        print(f"    {'endpoint':<30}{'n':>7}{'fail':>6}{'media ms':>12}{'p95 ms':>12}")
         for lbl, d in s["by_endpoint"].items():
-            name = lbl if len(lbl) <= 33 else lbl[:30] + "..."
-            print(f"    {name:<34}{d['count']:>7}{d['failed']:>6}{d['mean_ms']:>8}{d['p95_ms']:>8}")
+            name = lbl if len(lbl) <= 29 else lbl[:26] + "..."
+            print(f"    {name:<30}{d['count']:>7}{d['failed']:>6}{d['mean_ms']:>12.2f}{d['p95_ms']:>12.2f}")
     if s["slo_breached"]:
         print("  " + "-" * 58)
         print(f"  {RED}{BOLD}SLO SFORATE{RESET}")
@@ -1398,7 +1398,7 @@ def interactive():
 # --------------------------------------------------------------------------- #
 def _mk_cfg(target, specs, stages, model, total=None, concurrency=10, ramp=0.0,
             timeout=10.0, max_inflight=1000, max_error_rate=None, max_p95=None,
-            insecure=False, follow=False, ua_pool=None, accept_pool=None):
+            insecure=False, follow=True, ua_pool=None, accept_pool=None):
     if stages and total is None:
         concurrency = max([s.target for s in stages if s.target], default=concurrency)
     return Config(
@@ -1441,7 +1441,8 @@ def parse_args(argv):
     p.add_argument("--max-inflight", type=int, default=1000, help="cap richieste in volo nel modello open (default 1000)")
     p.add_argument("--max-error-rate", type=float, default=None, help="soglia SLO: %% errori max (exit!=0 se sforata)")
     p.add_argument("--max-p95", type=float, default=None, help="soglia SLO: p95 max in ms (exit!=0 se sforata)")
-    p.add_argument("--follow-redirects", action="store_true", help="segui i redirect 3xx")
+    p.add_argument("--no-follow-redirects", action="store_true",
+                   help="NON seguire i redirect 3xx (default: li segue fino all'URL finale)")
     p.add_argument("--insecure", action="store_true", help="non verificare il certificato TLS")
     p.add_argument("-o", "--json", default=None, help="salva il report JSON su file")
     p.add_argument("--html", default=None, help="salva il report HTML su file")
@@ -1511,7 +1512,7 @@ def main(argv=None):
         target, specs, stages, model, total=total, concurrency=args.concurrency,
         ramp=args.ramp_up, timeout=args.timeout, max_inflight=args.max_inflight,
         max_error_rate=args.max_error_rate, max_p95=args.max_p95,
-        insecure=args.insecure, follow=args.follow_redirects, ua_pool=ua_pool,
+        insecure=args.insecure, follow=not args.no_follow_redirects, ua_pool=ua_pool,
         accept_pool=accept_pool,
     )
 
