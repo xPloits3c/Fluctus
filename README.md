@@ -22,8 +22,11 @@ e report HTML/JSON autoconsistenti.
 
 - **Due modelli di carico**: *closed* (N utenti virtuali concorrenti) e *open*
   (richieste/secondo target, arrival-rate) — più realistico sotto saturazione.
-- **Profili a stadi**: gradini `livello + durata` definiti nello scenario, per
-  trovare il punto di rottura con una curva a scalini.
+- **Profili di carico**: costante, rampa, scalini, spike, soak — preset pronti su
+  un URL, più stadi liberi `livello + durata` definiti nello scenario.
+- **User-Agent e header realistici**: rotazione di default di UA (pool curato,
+  auto-aggiornato dalle API ufficiali Chrome/Firefox, offline-safe) e dei bundle
+  `Accept`/`Accept-Language`. UA fissi o da file quando servono.
 - **Scenari multi-endpoint pesati**: simula traffico realistico su più rotte,
   con breakdown delle metriche per endpoint.
 - **Dashboard live** nel terminale: sparkline del carico, salute del server in
@@ -63,6 +66,12 @@ python3 fluctus.py https://tuosito.it/ -c 50 -d 30 --html report.html
 # modello open: 200 richieste/secondo per 30s
 python3 fluctus.py https://tuosito.it/ --rps 200 -d 30
 
+# profilo spike: picco improvviso e ritorno, per testare il recupero
+python3 fluctus.py https://tuosito.it/ --profile spike -c 100 -d 60
+
+# rotazione User-Agent realistica (default) con aggiornamento forzato del pool
+python3 fluctus.py https://tuosito.it/ --ua-update -d 30
+
 # numero fisso di richieste
 python3 fluctus.py https://tuosito.it/ -n 5000 -c 40
 
@@ -82,7 +91,45 @@ Elenco completo con `python3 fluctus.py --help`.
 | **closed** | N utenti virtuali, ognuno rifà la richiesta appena arriva la risposta | capacità con un numero noto di utenti; il server fa da back-pressure |
 | **open** | dispatcher a tasso fisso di req/s, con cap sulle richieste in volo | realismo del traffico reale; qui p95/p99 schizzano *prima* che il throughput crolli |
 
-## Scenari e profili a stadi
+## Profili di carico
+
+Su un singolo URL puoi scegliere la *forma* del carico con `--profile` (o dal menu):
+
+| Profilo | Forma | A cosa serve |
+|---------|-------|--------------|
+| `costante` | livello fisso | capacità a regime |
+| `rampa` | salita lineare fino al picco | trovare il "ginocchio" gradualmente |
+| `scalini` | gradini crescenti (25/50/75/100%) | punto di rottura per gradini |
+| `spike` | picco improvviso e ritorno | recupero dopo un'ondata |
+| `soak` | carico moderato molto lungo | tenuta nel tempo, memory leak |
+
+Il picco è `-c` (concorrenza) oppure `--rps`; la durata è `-d`. Per forme su misura
+usa gli `stages` nello scenario.
+
+## User-Agent
+
+Di default Fluctus **ruota** gli User-Agent da un pool realistico (Chrome, Firefox,
+Safari, Edge; desktop e mobile), così il traffico somiglia a quello vero — utile se
+il server fa device detection, caching per-UA, o se un WAF/CDN diffida dell'UA di
+default di httpx.
+
+- `--ua rotate` (default) · `--ua off` · `--ua "stringa fissa"`
+- `--ua-file lista.txt` — ruota dai tuoi UA (uno per riga)
+- nello scenario, un `User-Agent` negli `headers` di un endpoint ha la precedenza
+
+Il pool si **auto-aggiorna** in modo pigro (solo se più vecchio di 30 giorni, o con
+`--ua-update`) ricavando le versioni correnti dalle **API ufficiali di Chrome e
+Firefox**; la cache sta in `~/.fluctus/useragents.json`. È offline-safe: senza rete
+usa la cache o il pool integrato e te lo segnala. Disattivi tutto con `--no-ua-update`;
+puoi puntare a una lista tua con `--ua-source URL`.
+
+Insieme agli UA, Fluctus ruota anche bundle realistici di **`Accept` e
+`Accept-Language`** (vari browser e locale: en, it, fr, de). Si disattiva con
+`--accept off`. Non tocca `Accept-Encoding` (lo gestisce httpx, che decomprime da
+sé) né `Accept-Charset` (obsoleto). Un header già presente in un endpoint dello
+scenario ha sempre la precedenza.
+
+## Scenari e stadi
 
 Uno scenario è un JSON con gli endpoint (pesati) e, opzionalmente, gli stadi di
 carico. Con `stages` presenti, il carico sale a gradini secondo durata e livello.
