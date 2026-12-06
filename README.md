@@ -84,6 +84,9 @@ Opzioni principali: `-c/--concurrency`, `--rps`, `-d/--duration`, `-n/--requests
 `-o/--json`, `--audit/--no-audit`, `--max-error-rate`, `--max-p95`, `-y/--yes`.
 Elenco completo con `python3 fluctus.py --help`.
 
+I redirect 3xx vengono **seguiti di default** fino all'URL finale, così misuri la
+pagina vera e non il rimbalzo. Per fermarti al 3xx grezzo usa `--no-follow-redirects`.
+
 ## Modelli di carico
 
 | Modello | Cosa fa | Quando usarlo |
