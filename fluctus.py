@@ -43,7 +43,7 @@ try:
 except ImportError:
     sys.exit("Manca la dipendenza 'httpx'. Installa con:  pip install httpx")
 
-VERSION = "1.9"
+VERSION = "1.17"
 DEFAULT_AUDIT = "fluctus_audit.jsonl"
 
 # --------------------------------------------------------------------------- #
@@ -53,6 +53,7 @@ _USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
 
 def _c(code: str) -> str:
+    """Restituisce il codice colore ANSI solo se i colori sono attivi, altrimenti stringa vuota."""
     return code if _USE_COLOR else ""
 
 
@@ -66,6 +67,7 @@ RED = _c("\033[91m"); BLUE = _c("\033[94m"); MAG = _c("\033[95m"); GREY = _c("\0
 # --------------------------------------------------------------------------- #
 @dataclass
 class Result:
+    """Esito di una singola richiesta: tempo relativo, latenza, status, errore, byte, etichetta."""
     t: float            # secondi dall'inizio del test
     latency_ms: float
     status: int | None  # None = nessuna risposta (errore di rete/timeout)
@@ -76,6 +78,7 @@ class Result:
 
 @dataclass
 class ReqSpec:
+    """Specifica di una richiesta da inviare: metodo, URL, header, body, peso, etichetta."""
     method: str
     url: str
     headers: dict
@@ -86,6 +89,7 @@ class ReqSpec:
 
 @dataclass
 class Stage:
+    """Uno stadio del profilo di carico: durata + livello (concorrenza o rps), con rampa opzionale."""
     duration: float
     target: int | None = None        # concorrenza finale (modello closed)
     rps: float | None = None         # richieste/secondo finale (modello open)
@@ -95,6 +99,7 @@ class Stage:
 
 @dataclass
 class Config:
+    """Configurazione completa di un run: bersaglio, profilo, motore, limiti, proxy, pool UA/Accept."""
     target: str
     specs: list
     stages: list                 # list[Stage]; vuoto => modalita' a conteggio
@@ -109,6 +114,7 @@ class Config:
     insecure: bool = False
     follow_redirects: bool = True
     engine: str = "http"          # "http" | "raw" | "browser"
+    proxy: str | None = None      # un solo proxy esplicito (mai rotazione)
     throttled: int = 0           # richieste non partite per cap in-flight (open)
     ua_pool: list = field(default_factory=list)
     accept_pool: list = field(default_factory=list)
@@ -130,6 +136,7 @@ class Budget:
 
 
 def make_picker(specs: list):
+    """Restituisce una funzione che sceglie una richiesta dal set (pesata se piu' d'una)."""
     if len(specs) == 1:
         only = specs[0]
         return lambda: only
@@ -153,10 +160,12 @@ def make_picker(specs: list):
 #  Scheduling degli stadi (a gradini / step-hold)
 # --------------------------------------------------------------------------- #
 def total_duration(stages: list) -> float:
+    """Durata totale (secondi) di una lista di stadi."""
     return sum(s.duration for s in stages)
 
 
 def stage_index(stages: list, elapsed: float) -> int:
+    """Indice (1-based) dello stadio attivo al tempo `elapsed`."""
     acc = 0.0
     for i, s in enumerate(stages):
         if elapsed < acc + s.duration:
@@ -166,6 +175,7 @@ def stage_index(stages: list, elapsed: float) -> int:
 
 
 def level_at(stages: list, elapsed: float) -> int:
+    """Concorrenza target al tempo `elapsed` (interpola se lo stadio e' una rampa)."""
     acc = 0.0
     for s in stages:
         if elapsed < acc + s.duration:
@@ -178,6 +188,7 @@ def level_at(stages: list, elapsed: float) -> int:
 
 
 def rate_at(stages: list, elapsed: float) -> float:
+    """Richieste/secondo target al tempo `elapsed` (interpola se lo stadio e' una rampa)."""
     acc = 0.0
     for s in stages:
         if elapsed < acc + s.duration:
@@ -193,6 +204,7 @@ PROFILES = ["costante", "rampa", "scalini", "spike", "soak"]
 
 
 def _profile_default_dur(profile: str) -> float:
+    """Durata di default consigliata per un profilo (il soak e' lungo)."""
     return 300.0 if profile == "soak" else 30.0
 
 
@@ -221,6 +233,7 @@ def build_profile(profile: str, model: str, peak, duration: float) -> list:
 
 
 def resolve_model(stages: list) -> str:
+    """Deduce il modello (closed/open) dagli stadi e valida che non siano misti."""
     has_rps = any(s.rps is not None for s in stages)
     has_tgt = any(s.target is not None for s in stages)
     if has_rps and has_tgt:
@@ -250,10 +263,11 @@ class HttpxDriver:
             max_connections=cfg.max_inflight if cfg.model == "open" else None,
             max_keepalive_connections=cfg.max_inflight if cfg.model == "open" else None,
         )
-        self._client = httpx.AsyncClient(
-            verify=not cfg.insecure, timeout=cfg.timeout, limits=limits,
-            follow_redirects=cfg.follow_redirects,
-        )
+        kwargs = dict(verify=not cfg.insecure, timeout=cfg.timeout, limits=limits,
+                      follow_redirects=cfg.follow_redirects)
+        if cfg.proxy:
+            kwargs["proxy"] = cfg.proxy
+        self._client = httpx.AsyncClient(**kwargs)
         await self._client.__aenter__()
         return self
 
@@ -266,50 +280,57 @@ class HttpxDriver:
         return r.status_code, len(r.content)
 
 
-class RawDriver:
-    """Raw: HTTP/1.1 ben formato su socket asyncio (Connection: close). Zero dipendenze.
-    Non segue i redirect: restituisce lo status grezzo (anche 3xx)."""
-    name = "raw"
+class SocketManager:
+    """Classe responsabile delle connessioni socket a basso livello, al servizio
+    dei motori che ne hanno bisogno (es. Raw). Centralizza contesto TLS, timeout e
+    chiusura pulita, nello stesso stile di sicurezza del resto del tool:
+    connessioni bounded, timeout su ogni operazione, richieste HTTP/1.1 ben
+    formate con 'Connection: close', nessun primitivo da flood."""
 
-    def __init__(self, cfg):
-        self.cfg = cfg
+    def __init__(self, timeout: float = 10.0, insecure: bool = False):
+        self.timeout = timeout
+        self._insecure = insecure
         self._ssl = None
 
-    async def __aenter__(self):
-        import ssl
-        ctx = ssl.create_default_context()
-        if self.cfg.insecure:
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-        self._ssl = ctx
-        return self
+    def _ssl_ctx(self):
+        if self._ssl is None:
+            import ssl
+            ctx = ssl.create_default_context()
+            if self._insecure:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            self._ssl = ctx
+        return self._ssl
 
-    async def __aexit__(self, *exc):
-        return False
+    async def open(self, host: str, port: int, use_tls: bool):
+        """Apre una connessione (con TLS se richiesto) entro il timeout."""
+        ssl_arg = self._ssl_ctx() if use_tls else None
+        return await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=ssl_arg,
+                                    server_hostname=host if use_tls else None),
+            timeout=self.timeout)
 
-    async def fetch(self, spec, headers):
-        sp = urlsplit(spec.url)
+    async def request(self, method: str, url: str, headers: dict, body: bytes | None):
+        """Esegue una richiesta HTTP/1.1 ben formata e restituisce (status, nbytes).
+        Ogni passo (connect, write, read) e' protetto da timeout."""
+        sp = urlsplit(url)
         host = sp.hostname
         port = sp.port or (443 if sp.scheme == "https" else 80)
-        use_ssl = self._ssl if sp.scheme == "https" else None
-        to = self.cfg.timeout
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=use_ssl,
-                                    server_hostname=host if use_ssl else None),
-            timeout=to)
+        to = self.timeout
+        reader, writer = await self.open(host, port, sp.scheme == "https")
         try:
             path = (sp.path or "/") + (("?" + sp.query) if sp.query else "")
-            lines = [f"{spec.method} {path} HTTP/1.1", f"Host: {host}", "Connection: close"]
+            lines = [f"{method} {path} HTTP/1.1", f"Host: {host}", "Connection: close"]
             for k, v in (headers or {}).items():
                 if k.lower() in ("host", "connection", "content-length"):
                     continue
                 lines.append(f"{k}: {v}")
-            body = spec.body or b""
+            body = body or b""
             if body:
                 lines.append(f"Content-Length: {len(body)}")
             raw = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "ignore") + body
             writer.write(raw)
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=to)
             status_line = await asyncio.wait_for(reader.readline(), timeout=to)
             if not status_line:
                 raise ConnectionError("risposta vuota")
@@ -329,6 +350,27 @@ class RawDriver:
                 pass
 
 
+class RawDriver:
+    """Raw: HTTP/1.1 ben formato su socket (Connection: close). Zero dipendenze.
+    Delega la gestione socket a SocketManager. Non segue i redirect: restituisce
+    lo status grezzo (anche 3xx)."""
+    name = "raw"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._sock = None
+
+    async def __aenter__(self):
+        self._sock = SocketManager(timeout=self.cfg.timeout, insecure=self.cfg.insecure)
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def fetch(self, spec, headers):
+        return await self._sock.request(spec.method, spec.url, headers, spec.body)
+
+
 class BrowserDriver:
     """Browser JS: Chromium headless via Playwright. Renderizza ed esegue il JS.
     Pesante: usa concorrenza bassa. Richiede il pacchetto 'playwright' + Chromium."""
@@ -342,7 +384,10 @@ class BrowserDriver:
     async def __aenter__(self):
         from playwright.async_api import async_playwright
         self._pw = await async_playwright().start()
-        self._browser = await self._pw.chromium.launch(headless=True)
+        launch_kwargs = {"headless": True}
+        if self.cfg.proxy:
+            launch_kwargs["proxy"] = {"server": self.cfg.proxy}
+        self._browser = await self._pw.chromium.launch(**launch_kwargs)
         return self
 
     async def __aexit__(self, *exc):
@@ -374,6 +419,7 @@ class BrowserDriver:
 
 
 def make_driver(cfg):
+    """Crea il motore di carico giusto in base a cfg.engine (http/raw/browser)."""
     if cfg.engine == "raw":
         return RawDriver(cfg)
     if cfg.engine == "browser":
@@ -382,6 +428,8 @@ def make_driver(cfg):
 
 
 async def do_request(driver, cfg: Config, spec: ReqSpec, results: list):
+    """Esegue una richiesta via driver, inietta UA/Accept coerenti (tranne col motore
+    browser, che usa i suoi header nativi) e registra l'esito nella lista risultati."""
     t_rel = time.perf_counter() - cfg.t0
     t_start = time.perf_counter()
     try:
@@ -413,11 +461,13 @@ async def do_request(driver, cfg: Config, spec: ReqSpec, results: list):
 
 
 async def count_worker(driver, cfg, budget, results, picker):
+    """Worker della modalita' a conteggio: invia finche' il budget di richieste non finisce."""
     while budget.take():
         await do_request(driver, cfg, picker(), results)
 
 
 async def engine_closed(driver, cfg: Config, results: list, picker):
+    """Motore closed a stadi: N utenti concorrenti che variano a gradini/rampa nel tempo."""
     dur = total_duration(cfg.stages)
     stop_at = cfg.t0 + dur
     max_c = max(s.target for s in cfg.stages)
@@ -461,6 +511,7 @@ async def engine_simple(driver, cfg: Config, results: list, picker):
 
 
 async def engine_open(driver, cfg: Config, results: list, picker):
+    """Motore open: dispatcher che spara al tasso di req/s target, con cap sulle richieste in volo."""
     dur = total_duration(cfg.stages)
     stop_at = cfg.t0 + dur
     sem = asyncio.Semaphore(cfg.max_inflight)
@@ -491,6 +542,8 @@ async def engine_open(driver, cfg: Config, results: list, picker):
 
 
 async def run(cfg: Config):
+    """Orchestratore di un run: crea il driver, avvia la dashboard e l'engine giusto,
+    e ritorna (lista risultati, durata reale)."""
     driver = make_driver(cfg)
     async with driver:
         results: list = []
@@ -522,6 +575,7 @@ async def run(cfg: Config):
 #  Analisi
 # --------------------------------------------------------------------------- #
 def percentile(sorted_vals: list, p: float) -> float:
+    """Percentile p (0-100) di una lista gia' ordinata, con interpolazione lineare."""
     if not sorted_vals:
         return 0.0
     if len(sorted_vals) == 1:
@@ -534,6 +588,7 @@ def percentile(sorted_vals: list, p: float) -> float:
 
 
 def _lat_block(latencies: list) -> dict:
+    """Riassunto latenze (min/media/p50/p90/p95/p99/max) da una lista di ms."""
     lat = sorted(latencies)
     return {
         "min": round(lat[0], 2) if lat else 0,
@@ -560,6 +615,8 @@ def profile_desc(cfg: Config):
 
 
 def summarize(cfg: Config, results: list, wall: float) -> dict:
+    """Aggrega i risultati in un riepilogo: throughput, latenze, status, errori,
+    breakdown per endpoint e stato delle soglie SLO."""
     total = len(results)
     ok = [r for r in results if r.status is not None]
     failed = [r for r in results if r.status is None]
@@ -574,6 +631,7 @@ def summarize(cfg: Config, results: list, wall: float) -> dict:
         "method": cfg.specs[0].method if len(cfg.specs) == 1 else "MIXED",
         "model": cfg.model if cfg.total is None else "closed",
         "engine": cfg.engine,
+        "proxy": cfg.proxy,
         "profile": label,
         "peak": peak,
         "stages": len(cfg.stages),
@@ -618,6 +676,7 @@ def summarize(cfg: Config, results: list, wall: float) -> dict:
 
 
 def timeline(results: list, wall: float) -> dict:
+    """Serie temporali al secondo (req/s, errori/s, latenza p50/p95) per i grafici."""
     buckets = max(int(math.ceil(wall)), 1)
     rps = [0] * buckets
     errs = [0] * buckets
@@ -641,6 +700,7 @@ def timeline(results: list, wall: float) -> dict:
 
 
 def latency_histogram(results: list, bins: int = 24) -> dict:
+    """Istogramma della distribuzione delle latenze (conteggi per bin), per il report HTML."""
     lat = [r.latency_ms for r in results if r.status is not None]
     if not lat:
         return {"edges": [], "counts": [], "lo": 0, "hi": 0}
@@ -662,6 +722,7 @@ SPARK = "▁▂▃▄▅▆▇█"
 
 
 def _sparkline(vals: list, width: int = 26) -> str:
+    """Mini grafico a blocchi unicode dei valori recenti, per la dashboard live."""
     vals = vals[-width:]
     if not vals:
         return ""
@@ -674,11 +735,13 @@ def _sparkline(vals: list, width: int = 26) -> str:
 
 
 def _bar(pct: float, cells: int = 9) -> str:
+    """Barra testuale piena/vuota per una percentuale (es. salute server)."""
     filled = max(0, min(int(round(pct / 100 * cells)), cells))
     return "█" * filled + "░" * (cells - filled)
 
 
 def _hcount(n: int) -> str:
+    """Conteggio compatto per la dashboard (1.2k, 3.40M)."""
     if n < 1000:
         return str(n)
     if n < 1_000_000:
@@ -702,6 +765,7 @@ def _recent_health(results: list, elapsed: float, window: float = 2.0):
 
 
 def _health_color(pct):
+    """Colore della salute server: verde >=99%, giallo >=90%, rosso sotto."""
     if pct is None:
         return GREY
     if pct >= 99:
@@ -712,6 +776,7 @@ def _health_color(pct):
 
 
 def _level_line(cfg: Config, results: list, elapsed: float, dur) -> str:
+    """Riga di stato della dashboard: stadio corrente e livello (utenti o req/s)."""
     if cfg.total is not None:
         return f"{cfg.concurrency} utenti · {len(results)}/{cfg.total} req"
     si = stage_index(cfg.stages, elapsed)
@@ -723,6 +788,8 @@ def _level_line(cfg: Config, results: list, elapsed: float, dur) -> str:
 
 
 async def dashboard(cfg: Config, results: list, stop_flag: asyncio.Event, dur):
+    """Dashboard live nel terminale (sparkline del carico, salute server, latenza,
+    status); fuori dal TTY ripiega su una riga singola. Gira finche' stop_flag e' set."""
     tty = sys.stdout.isatty()
     last_done = 0
     printed = 0
@@ -788,6 +855,7 @@ async def dashboard(cfg: Config, results: list, stop_flag: asyncio.Event, dur):
 #  Output console
 # --------------------------------------------------------------------------- #
 def human_bytes(n: int) -> str:
+    """Byte in forma leggibile (B/KB/MB/GB)."""
     x = float(n)
     for unit in ("B", "KB", "MB", "GB"):
         if x < 1024 or unit == "GB":
@@ -797,10 +865,13 @@ def human_bytes(n: int) -> str:
 
 
 def _fmt(v: float) -> str:
+    """Numero senza decimali se intero, altrimenti con uno (per le etichette dei grafici)."""
     return f"{v:.0f}" if v == int(v) else f"{v:.1f}"
 
 
 def print_report(s: dict) -> None:
+    """Stampa il report finale sul terminale (profilo, latenze, status, errori,
+    per-endpoint, soglie SLO)."""
     L = s["latency_ms"]
     line = "=" * 60
     print()
@@ -810,6 +881,8 @@ def print_report(s: dict) -> None:
     peak_u = "req/s" if s["model"] == "open" else "utenti"
     print(f"  Motore / profilo      {s.get('engine', 'http')} · {s['model']} · "
           f"picco {s['peak']} {peak_u} · {s['stages'] or 1} stadio/i")
+    if s.get("proxy"):
+        print(f"  Proxy                 {s['proxy']}")
     print(f"  Metodo / endpoint     {s['method']}  ({s['endpoints']})")
     print(f"  Durata reale          {s['wall_seconds']} s")
     print(f"  Richieste totali      {BOLD}{s['requests_total']}{RESET}")
@@ -852,10 +925,12 @@ def print_report(s: dict) -> None:
 #  Output HTML
 # --------------------------------------------------------------------------- #
 def esc(x) -> str:
+    """Escape HTML per i testi inseriti nel report."""
     return _html.escape(str(x))
 
 
 def _line_svg(title: str, series: list, colors: list, xs: list, names=None) -> str:
+    """Grafico a linee SVG (throughput o latenza nel tempo) per il report HTML."""
     W, H, pad = 600, 220, 42
     allv = [v for ser in series for v in ser]
     vmax = max(allv) if allv else 1
@@ -907,6 +982,7 @@ def _line_svg(title: str, series: list, colors: list, xs: list, names=None) -> s
 
 
 def _hist_svg(title: str, hist: dict) -> str:
+    """Istogramma SVG delle latenze per il report HTML."""
     W, H, pad = 600, 220, 42
     counts = hist.get("counts", [])
     inner = f'<svg viewBox="0 0 {W} {H}" width="100%" preserveAspectRatio="xMidYMid meet">'
@@ -930,6 +1006,7 @@ def _hist_svg(title: str, hist: dict) -> str:
 
 
 def write_html(path: str, cfg: Config, s: dict, tl: dict, hist: dict) -> None:
+    """Scrive il report HTML autoconsistente (tile, 4 grafici, tabelle, banner SLO)."""
     L = s["latency_ms"]
     peak_u = "req/s" if s["model"] == "open" else "utenti"
     c1 = _line_svg("Throughput (req/s)", [tl["rps"]], ["#4f8cff"], tl["seconds"])
@@ -1053,10 +1130,12 @@ def write_html(path: str, cfg: Config, s: dict, tl: dict, hist: dict) -> None:
 #  Audit log
 # --------------------------------------------------------------------------- #
 def write_audit(path: str, cfg: Config, s: dict) -> None:
+    """Appende una riga JSON all'audit log: target, profilo, error-rate, p95/p99, SLO."""
     rec = {
         "ts": s["timestamp_utc"],
         "target": s["target"],
         "model": s["model"],
+        "proxy": s.get("proxy"),
         "profile": s["profile"],
         "peak": s["peak"],
         "stages": s["stages"],
@@ -1080,11 +1159,13 @@ def write_audit(path: str, cfg: Config, s: dict) -> None:
 #  Scenari
 # --------------------------------------------------------------------------- #
 def _path_of(url: str) -> str:
+    """Percorso + query di un URL (usato per le etichette degli endpoint)."""
     sp = urlsplit(url)
     return (sp.path or "/") + (("?" + sp.query) if sp.query else "")
 
 
 def _encode_body(body) -> bytes | None:
+    """Codifica un body (dict/list -> JSON, altrimenti stringa) in byte."""
     if body is None:
         return None
     if isinstance(body, (dict, list)):
@@ -1093,6 +1174,7 @@ def _encode_body(body) -> bytes | None:
 
 
 def load_scenario(path: str):
+    """Carica uno scenario JSON (endpoint pesati + stadi opzionali). Ritorna (specs, target, stadi)."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     base = (data.get("base_url") or "").rstrip("/")
@@ -1120,6 +1202,64 @@ def load_scenario(path: str):
         stages.append(Stage(dur, int(tgt) if tgt is not None else None,
                             float(rps) if rps is not None else None))
     return specs, (base or specs[0].url), stages
+
+
+_HTTP_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+
+
+def load_requests_file(path: str, base_url: str = ""):
+    """Carica un file di path/richieste: una richiesta per riga.
+    Formato:  [METODO] percorso-o-URL [body]   (METODO opzionale, default GET).
+    Righe vuote o che iniziano con '#' sono ignorate. I percorsi si uniscono
+    all'URL base; una riga con URL completo (http...) e' usata cosi' com'e'."""
+    base = (base_url or "").rstrip("/")
+    specs = []
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            method = "GET"
+            rest = line
+            head = line.split(None, 1)
+            if head and head[0].upper() in _HTTP_METHODS:
+                method = head[0].upper()
+                rest = head[1] if len(head) > 1 else ""
+            seg = rest.split(None, 1)
+            target = seg[0] if seg else "/"
+            body_s = seg[1].strip() if len(seg) > 1 else None
+            url = target if "://" in target else ((base + target) if base else target)
+            body = body_s.encode("utf-8") if body_s else None
+            specs.append(ReqSpec(method, url, {}, body, 1.0, f"{method} {_path_of(url)}"))
+    if not specs:
+        raise ValueError("file vuoto (nessuna richiesta valida)")
+    return specs
+
+
+def _valid_proxy(url: str) -> bool:
+    """True se la stringa e' un proxy valido (schema http/https/socks5 + host)."""
+    sp = urlsplit(url)
+    return sp.scheme in ("http", "https", "socks5", "socks5h") and bool(sp.hostname)
+
+
+def load_proxy_file(path: str) -> str:
+    """Carica UN SOLO proxy da file. Fluctus rifiuta la rotazione multi-proxy:
+    usare molti IP serve ad aggirare rate-limit e blocchi, non e' un test pulito."""
+    entries = []
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            entries.append(line)
+    if not entries:
+        raise ValueError("nessun proxy nel file")
+    if len(entries) > 1:
+        raise ValueError(f"consentito un solo proxy, trovati {len(entries)}: "
+                         "Fluctus non ruota i proxy (la rotazione multi-IP aggira i blocchi)")
+    if not _valid_proxy(entries[0]):
+        raise ValueError(f"proxy non valido: {entries[0]!r} (usa schema://host:porta)")
+    return entries[0]
 
 
 EXAMPLE_SCENARIO = {
@@ -1191,10 +1331,12 @@ UA_SRC_FIREFOX = "https://product-details.mozilla.org/1.0/firefox_versions.json"
 
 
 def _has_ua(headers: dict) -> bool:
+    """True se gli header contengono gia' uno User-Agent esplicito."""
     return any(k.lower() == "user-agent" for k in headers)
 
 
 def _fetch_browser_versions(timeout: float = 5.0):
+    """Scarica le versioni correnti di Chrome e Firefox dalle API ufficiali (best-effort)."""
     chrome = firefox = None
     try:
         chrome = httpx.get(UA_SRC_CHROME, timeout=timeout).json()["versions"][0]["version"]
@@ -1297,6 +1439,7 @@ def load_ua_pool(mode="rotate", ua_file=None, source=None, auto_update=True, for
 
 
 def _menu_ua():
+    """Prompt del menu per la modalita' User-Agent (rotazione/fisso/off). Ritorna (pool, nota)."""
     q = ask("User-Agent: (r)otazione realistica / (f)isso / (o)ff", "r").lower()
     if q.startswith("f"):
         return load_ua_pool(ask("Stringa User-Agent", "") or "rotate")
@@ -1309,6 +1452,7 @@ def _menu_ua():
 #  Conferma pre-run + esecuzione
 # --------------------------------------------------------------------------- #
 def preview_text(cfg: Config) -> str:
+    """Riga di anteprima del profilo (modello, picco, durata, richieste stimate)."""
     label, peak, dur, est = profile_desc(cfg)
     unit = "req/s" if cfg.model == "open" and cfg.total is None else "utenti"
     if cfg.total is not None:
@@ -1320,6 +1464,8 @@ def preview_text(cfg: Config) -> str:
 
 
 def confirm_run(cfg: Config, assume_yes: bool) -> bool:
+    """Mostra il picco previsto e chiede conferma prima dell'avvio (salta in
+    non-interattivo o con --yes). E' la 'protezione del quanto'."""
     print(f"  {BOLD}Profilo:{RESET} {preview_text(cfg)}")
     if assume_yes or not sys.stdin.isatty():
         return True
@@ -1332,10 +1478,14 @@ def confirm_run(cfg: Config, assume_yes: bool) -> bool:
 
 
 def execute(cfg: Config, json_path=None, html_path=None, audit_path=None, assume_yes=False):
+    """Conferma, esegue il run, stampa il report e salva JSON/HTML/audit se richiesti.
+    Ritorna (summary, timeline, histogram) o None se annullato/errore."""
     if not confirm_run(cfg, assume_yes):
         print(f"  {DIM}annullato.{RESET}")
         return None
     print(f"  {GREEN}Fluctus{RESET} -> {cfg.target}")
+    if cfg.engine == "raw" and cfg.proxy:
+        print(f"  {YELLOW}Il motore raw va diretto: proxy ignorato.{RESET}")
     try:
         results, wall = asyncio.run(run(cfg))
     except KeyboardInterrupt:
@@ -1365,6 +1515,7 @@ def execute(cfg: Config, json_path=None, html_path=None, audit_path=None, assume
 #  Menu interattivo
 # --------------------------------------------------------------------------- #
 def banner():
+    """Stampa il banner ASCII di Fluctus."""
     W = 46
     title = "   F L U C T U S   ·  v" + VERSION
     sub = "   load tester HTTP asincrono"
@@ -1383,6 +1534,7 @@ def banner():
 
 
 def ask(prompt: str, default=None) -> str:
+    """Prompt interattivo con valore di default; ritorna la risposta o il default."""
     suffix = f" {GREY}[{default}]{RESET}" if default not in (None, "") else ""
     try:
         val = input(f"  {GREEN}>{RESET} {prompt}{suffix}: ").strip()
@@ -1393,6 +1545,7 @@ def ask(prompt: str, default=None) -> str:
 
 
 def _ask_save(cfg, summary, tl, hist):
+    """Chiede, a fine run nel menu, se salvare il report in HTML e/o JSON."""
     if ask("Salvare report HTML? (s/N)", "N").lower().startswith("s"):
         p = ask("Percorso file HTML", "report.html") or "report.html"
         write_html(p, cfg, summary, tl, hist)
@@ -1405,6 +1558,7 @@ def _ask_save(cfg, summary, tl, hist):
 
 
 def _playwright_ok() -> bool:
+    """True se il pacchetto Playwright e' importabile (motore browser disponibile)."""
     try:
         import importlib
         importlib.import_module("playwright")
@@ -1435,6 +1589,7 @@ def _ensure_browser_engine() -> bool:
 
 
 def _ask_engine() -> str:
+    """Prompt del menu per scegliere il motore (http/raw/browser); offre l'install del browser."""
     print(f"  {DIM}motore: 1 Intelligente (httpx) · 2 Raw (socket) · 3 Browser JS{RESET}")
     engine = {"1": "http", "2": "raw", "3": "browser"}.get(ask("Motore di carico", "1"), "http")
     if engine == "browser":
@@ -1444,7 +1599,31 @@ def _ask_engine() -> str:
     return engine
 
 
+def _ask_proxy(engine: str):
+    """Chiede un singolo proxy (auto-rileva proxy.txt con conferma). Mai rotazione."""
+    proxy = None
+    if os.path.exists("proxy.txt"):
+        if ask("Trovato proxy.txt — usarlo? (S/n)", "S").lower().startswith("s"):
+            try:
+                proxy = load_proxy_file("proxy.txt")
+            except (OSError, ValueError) as e:
+                print(f"  {RED}Proxy non valido: {e}{RESET}")
+    if proxy is None:
+        p = ask("Proxy singolo schema://host:porta (vuoto = nessuno)", "")
+        if p.strip():
+            if _valid_proxy(p.strip()):
+                proxy = p.strip()
+            else:
+                print(f"  {RED}Proxy ignorato (formato non valido).{RESET}")
+    if proxy:
+        print(f"  {DIM}proxy: {proxy}{RESET}")
+        if engine == "raw":
+            print(f"  {YELLOW}Nota: il motore raw va diretto, il proxy sara' ignorato.{RESET}")
+    return proxy
+
+
 def _ask_profile() -> str:
+    """Prompt del menu per scegliere il profilo di carico (costante/rampa/scalini/spike/soak)."""
     print(f"  {DIM}profili: 1 costante · 2 rampa · 3 scalini · 4 spike · 5 soak{RESET}")
     m = {"1": "costante", "2": "rampa", "3": "scalini", "4": "spike", "5": "soak"}
     v = ask("Profilo di carico", "1").lower()
@@ -1452,6 +1631,8 @@ def _ask_profile() -> str:
 
 
 def menu_single():
+    """Menu 'Carico su un URL': chiede URL, porta, file path, proxy, motore, profilo,
+    durata e picco, poi esegue il run."""
     print(f"\n  {BOLD}Carico su un URL{RESET}")
     url = ask("URL del servizio (es. https://tuosito.it/)")
     if not url:
@@ -1465,18 +1646,38 @@ def menu_single():
         if port.strip().isdigit():
             host = sp.hostname or sp.netloc
             url = urlunsplit((sp.scheme, f"{host}:{port.strip()}", sp.path or "/", sp.query, sp.fragment))
+    specs_file = None
+    # Auto-rilevamento (con conferma) di un paths.txt nella cartella corrente.
+    if os.path.exists("paths.txt"):
+        if ask("Trovato paths.txt in cartella — usarlo? (S/n)", "S").lower().startswith("s"):
+            try:
+                specs_file = load_requests_file("paths.txt", url)
+                print(f"  {DIM}{len(specs_file)} richieste caricate da paths.txt.{RESET}")
+            except (OSError, ValueError) as e:
+                print(f"  {RED}File non valido: {e}{RESET}")
+    if specs_file is None:
+        pkt = ask("File di path .txt (vuoto = solo questo URL)", "")
+        if pkt.strip():
+            try:
+                specs_file = load_requests_file(pkt.strip(), url)
+                print(f"  {DIM}{len(specs_file)} richieste caricate dal file.{RESET}")
+            except (OSError, ValueError) as e:
+                print(f"  {RED}File non valido: {e}{RESET}")
+                specs_file = None
     engine = _ask_engine()
+    proxy = _ask_proxy(engine)
     model = "open" if ask("Modello: (c)oncorrenza o (r)ichieste/sec", "c").lower().startswith("r") else "closed"
     profile = _ask_profile()
     dd = _profile_default_dur(profile)
     dur = float(ask("Durata (secondi)", str(int(dd))) or dd)
-    spec = [ReqSpec("GET", url, {}, None, 1.0, f"GET {_path_of(url)}")]
+    spec = specs_file if specs_file else [ReqSpec("GET", url, {}, None, 1.0, f"GET {_path_of(url)}")]
     if model == "open":
         peak = float(ask("Picco richieste/secondo", "100") or 100)
     else:
         dpeak = "8" if engine == "browser" else "50"
         peak = int(ask("Picco concorrenza (utenti)", dpeak) or dpeak)
     cfg = _mk_cfg(url, spec, build_profile(profile, model, peak, dur), model, engine=engine)
+    cfg.proxy = proxy
     if engine == "browser":
         print(f"  {DIM}Il browser usa i suoi header nativi coerenti (UA di Chromium).{RESET}")
     else:
@@ -1490,6 +1691,7 @@ def menu_single():
 
 
 def menu_scenario():
+    """Menu 'Scenario avanzato': carica uno scenario JSON (endpoint + stadi) e lo esegue."""
     print(f"\n  {BOLD}Scenario avanzato{RESET}")
     path = ask("File scenario JSON", "scenario.json") or "scenario.json"
     try:
@@ -1525,9 +1727,14 @@ def menu_scenario():
         else:
             peak = int(ask("Picco concorrenza (utenti)", "20") or 20)
         cfg = _mk_cfg(target, specs, build_profile(profile, model, peak, dur), model)
-    cfg.ua_pool, ua_note = _menu_ua()
-    if ua_note:
-        print(f"  {DIM}{ua_note}{RESET}")
+    cfg.engine = _ask_engine()
+    cfg.proxy = _ask_proxy(cfg.engine)
+    if cfg.engine == "browser":
+        print(f"  {DIM}Il browser usa i suoi header nativi coerenti (UA di Chromium).{RESET}")
+    else:
+        cfg.ua_pool, ua_note = _menu_ua()
+        if ua_note:
+            print(f"  {DIM}{ua_note}{RESET}")
     print()
     out = execute(cfg, audit_path=DEFAULT_AUDIT)
     if out:
@@ -1535,6 +1742,7 @@ def menu_scenario():
 
 
 def menu_make_scenario():
+    """Menu: genera un file scenario.json d'esempio."""
     print(f"\n  {BOLD}Crea scenario d'esempio{RESET}")
     path = ask("Dove salvarlo", "scenario.json") or "scenario.json"
     with open(path, "w", encoding="utf-8") as f:
@@ -1544,6 +1752,7 @@ def menu_make_scenario():
 
 
 def menu_info():
+    """Menu: stampa la guida rapida (motori, modelli, profili, UA, proxy, sicurezza)."""
     print(f"""
   {BOLD}Fluctus{RESET} v{VERSION} - load tester HTTP asincrono
 
@@ -1565,6 +1774,14 @@ def menu_info():
     auto-update pigro da API ufficiali Chrome/Firefox (--ua-update/--no-ua-update),
     piu' Accept/Accept-Language coerenti con la famiglia dell'UA (--accept rotate/off)
 
+  {CYAN}Proxy{RESET}
+    un SOLO proxy esplicito (--proxy schema://host:porta, o proxy.txt).
+    Fluctus NON ruota i proxy: niente evasione di rate-limit/blocchi.
+
+  {CYAN}Path / richieste da file{RESET}
+    --requests-file paths.txt (o dal menu): una richiesta per riga,
+    [METODO] percorso [body]; i percorsi si uniscono all'URL base
+
   {CYAN}Misura{RESET}
     throughput, latenza p50/p90/p95/p99, status code, errori,
     breakdown per endpoint, istogramma latenze, errori/sec.
@@ -1584,6 +1801,7 @@ def menu_info():
 
 
 def interactive():
+    """Ciclo del menu interattivo (banner + scelta tra le modalita')."""
     banner()
     actions = {"1": menu_single, "2": menu_scenario, "3": menu_make_scenario, "4": menu_info}
     while True:
@@ -1610,19 +1828,22 @@ def interactive():
 # --------------------------------------------------------------------------- #
 def _mk_cfg(target, specs, stages, model, total=None, concurrency=10, ramp=0.0,
             timeout=10.0, max_inflight=1000, max_error_rate=None, max_p95=None,
-            insecure=False, follow=True, ua_pool=None, accept_pool=None, engine="http"):
+            insecure=False, follow=True, ua_pool=None, accept_pool=None, engine="http",
+            proxy=None):
+    """Costruisce un Config con default sensati (ricava la concorrenza dagli stadi)."""
     if stages and total is None:
         concurrency = max([s.target for s in stages if s.target], default=concurrency)
     return Config(
         target=target, specs=specs, stages=stages, model=model, total=total,
         concurrency=concurrency, ramp_up=ramp, timeout=timeout, max_inflight=max_inflight,
         max_error_rate=max_error_rate, max_p95=max_p95, insecure=insecure, follow_redirects=follow,
-        engine=engine, ua_pool=ua_pool or [],
+        engine=engine, proxy=proxy, ua_pool=ua_pool or [],
         accept_pool=(ACCEPT_LANGS if accept_pool is None else accept_pool),
     )
 
 
 def parse_args(argv):
+    """Definisce e analizza gli argomenti da riga di comando."""
     p = argparse.ArgumentParser(
         prog="fluctus",
         description="Load tester HTTP asincrono. Usa solo su servizi tuoi o autorizzati.",
@@ -1630,6 +1851,8 @@ def parse_args(argv):
     p.add_argument("url", nargs="?", help="URL da testare; se omesso parte il menu interattivo")
     p.add_argument("-i", "--interactive", action="store_true", help="forza il menu interattivo")
     p.add_argument("--scenario", default=None, help="file JSON di scenario (endpoint + stadi)")
+    p.add_argument("--requests-file", default=None,
+                   help="file di path/richieste: una per riga ([METODO] percorso [body])")
     p.add_argument("-c", "--concurrency", type=int, default=10, help="utenti concorrenti (default 10)")
     p.add_argument("--rps", type=float, default=None, help="modello open: richieste/secondo target")
     p.add_argument("--profile", choices=["costante", "rampa", "scalini", "spike", "soak"],
@@ -1658,6 +1881,9 @@ def parse_args(argv):
     p.add_argument("--insecure", action="store_true", help="non verificare il certificato TLS")
     p.add_argument("--engine", choices=["http", "raw", "browser"], default="http",
                    help="motore: http (intelligente, default), raw (socket), browser (JS)")
+    p.add_argument("--proxy", default=None, help="un singolo proxy (schema://host:porta)")
+    p.add_argument("--proxy-file", default=None,
+                   help="file con UN solo proxy (Fluctus rifiuta la rotazione multi-IP)")
     p.add_argument("-o", "--json", default=None, help="salva il report JSON su file")
     p.add_argument("--html", default=None, help="salva il report HTML su file")
     p.add_argument("--audit", default=DEFAULT_AUDIT, help=f"file audit JSONL (default {DEFAULT_AUDIT})")
@@ -1667,6 +1893,7 @@ def parse_args(argv):
 
 
 def main(argv=None):
+    """Punto d'ingresso: menu interattivo senza argomenti, altrimenti run da riga di comando."""
     args = parse_args(argv if argv is not None else sys.argv[1:])
 
     if args.interactive or (not args.url and not args.scenario):
@@ -1692,9 +1919,15 @@ def main(argv=None):
             k, v = h.split(":", 1)
             headers[k.strip()] = v.strip()
         url = args.url if "://" in args.url else "http://" + args.url
-        method = args.method.upper()
-        body = args.body.encode("utf-8") if args.body else None
-        specs = [ReqSpec(method, url, headers, body, 1.0, f"{method} {_path_of(url)}")]
+        if args.requests_file:
+            try:
+                specs = load_requests_file(args.requests_file, url)
+            except (OSError, ValueError) as e:
+                sys.exit(f"File richieste non valido: {e}")
+        else:
+            method = args.method.upper()
+            body = args.body.encode("utf-8") if args.body else None
+            specs = [ReqSpec(method, url, headers, body, 1.0, f"{method} {_path_of(url)}")]
         target = url
         sc_stages = []
 
@@ -1723,13 +1956,21 @@ def main(argv=None):
         print(f"  {DIM}{ua_note}{RESET}")
     if args.engine == "browser" and not _playwright_ok():
         sys.exit("Motore browser: installa prima con  pip install playwright && playwright install chromium")
+    proxy = args.proxy
+    if args.proxy_file and not proxy:
+        try:
+            proxy = load_proxy_file(args.proxy_file)
+        except (OSError, ValueError) as e:
+            sys.exit(f"Proxy non valido: {e}")
+    if proxy and not _valid_proxy(proxy):
+        sys.exit(f"Proxy non valido: {proxy!r} (usa schema://host:porta)")
     accept_pool = [] if args.accept == "off" else ACCEPT_LANGS
     cfg = _mk_cfg(
         target, specs, stages, model, total=total, concurrency=args.concurrency,
         ramp=args.ramp_up, timeout=args.timeout, max_inflight=args.max_inflight,
         max_error_rate=args.max_error_rate, max_p95=args.max_p95,
         insecure=args.insecure, follow=not args.no_follow_redirects, ua_pool=ua_pool,
-        accept_pool=accept_pool, engine=args.engine,
+        accept_pool=accept_pool, engine=args.engine, proxy=proxy,
     )
 
     audit_path = None if args.no_audit else args.audit
