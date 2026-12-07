@@ -43,7 +43,7 @@ try:
 except ImportError:
     sys.exit("Manca la dipendenza 'httpx'. Installa con:  pip install httpx")
 
-VERSION = "1.7"
+VERSION = "1.9"
 DEFAULT_AUDIT = "fluctus_audit.jsonl"
 
 # --------------------------------------------------------------------------- #
@@ -108,6 +108,7 @@ class Config:
     max_p95: float | None         # soglia SLO (ms)
     insecure: bool = False
     follow_redirects: bool = True
+    engine: str = "http"          # "http" | "raw" | "browser"
     throttled: int = 0           # richieste non partite per cap in-flight (open)
     ua_pool: list = field(default_factory=list)
     accept_pool: list = field(default_factory=list)
@@ -232,39 +233,191 @@ def resolve_model(stages: list) -> str:
 # --------------------------------------------------------------------------- #
 #  Motore
 # --------------------------------------------------------------------------- #
-async def do_request(client, cfg: Config, spec: ReqSpec, results: list):
+# --------------------------------------------------------------------------- #
+#  Motori di carico (driver intercambiabili dietro gli stessi engine/profili)
+# --------------------------------------------------------------------------- #
+class HttpxDriver:
+    """Intelligente: client HTTP completo (redirect, TLS, cookie, decompressione)."""
+    name = "http"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._client = None
+
+    async def __aenter__(self):
+        cfg = self.cfg
+        limits = httpx.Limits(
+            max_connections=cfg.max_inflight if cfg.model == "open" else None,
+            max_keepalive_connections=cfg.max_inflight if cfg.model == "open" else None,
+        )
+        self._client = httpx.AsyncClient(
+            verify=not cfg.insecure, timeout=cfg.timeout, limits=limits,
+            follow_redirects=cfg.follow_redirects,
+        )
+        await self._client.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        await self._client.__aexit__(*exc)
+
+    async def fetch(self, spec, headers):
+        r = await self._client.request(spec.method, spec.url,
+                                       headers=headers or None, content=spec.body)
+        return r.status_code, len(r.content)
+
+
+class RawDriver:
+    """Raw: HTTP/1.1 ben formato su socket asyncio (Connection: close). Zero dipendenze.
+    Non segue i redirect: restituisce lo status grezzo (anche 3xx)."""
+    name = "raw"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._ssl = None
+
+    async def __aenter__(self):
+        import ssl
+        ctx = ssl.create_default_context()
+        if self.cfg.insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        self._ssl = ctx
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def fetch(self, spec, headers):
+        sp = urlsplit(spec.url)
+        host = sp.hostname
+        port = sp.port or (443 if sp.scheme == "https" else 80)
+        use_ssl = self._ssl if sp.scheme == "https" else None
+        to = self.cfg.timeout
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=use_ssl,
+                                    server_hostname=host if use_ssl else None),
+            timeout=to)
+        try:
+            path = (sp.path or "/") + (("?" + sp.query) if sp.query else "")
+            lines = [f"{spec.method} {path} HTTP/1.1", f"Host: {host}", "Connection: close"]
+            for k, v in (headers or {}).items():
+                if k.lower() in ("host", "connection", "content-length"):
+                    continue
+                lines.append(f"{k}: {v}")
+            body = spec.body or b""
+            if body:
+                lines.append(f"Content-Length: {len(body)}")
+            raw = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "ignore") + body
+            writer.write(raw)
+            await writer.drain()
+            status_line = await asyncio.wait_for(reader.readline(), timeout=to)
+            if not status_line:
+                raise ConnectionError("risposta vuota")
+            parts = status_line.split()
+            status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=to)
+                if line in (b"\r\n", b"\n", b""):
+                    break
+            body_bytes = await asyncio.wait_for(reader.read(), timeout=to)
+            return status, len(body_bytes)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+class BrowserDriver:
+    """Browser JS: Chromium headless via Playwright. Renderizza ed esegue il JS.
+    Pesante: usa concorrenza bassa. Richiede il pacchetto 'playwright' + Chromium."""
+    name = "browser"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._pw = None
+        self._browser = None
+
+    async def __aenter__(self):
+        from playwright.async_api import async_playwright
+        self._pw = await async_playwright().start()
+        self._browser = await self._pw.chromium.launch(headless=True)
+        return self
+
+    async def __aexit__(self, *exc):
+        try:
+            if self._browser:
+                await self._browser.close()
+        finally:
+            if self._pw:
+                await self._pw.stop()
+        return False
+
+    async def fetch(self, spec, headers):
+        ctx = await self._browser.new_context(
+            extra_http_headers={str(k): str(v) for k, v in (headers or {}).items()},
+            ignore_https_errors=self.cfg.insecure,
+        )
+        page = await ctx.new_page()
+        try:
+            resp = await page.goto(spec.url, wait_until="load",
+                                   timeout=self.cfg.timeout * 1000)
+            status = resp.status if resp else 0
+            try:
+                nbytes = len(await resp.body()) if resp else 0
+            except Exception:
+                nbytes = 0
+            return status, nbytes
+        finally:
+            await ctx.close()
+
+
+def make_driver(cfg):
+    if cfg.engine == "raw":
+        return RawDriver(cfg)
+    if cfg.engine == "browser":
+        return BrowserDriver(cfg)
+    return HttpxDriver(cfg)
+
+
+async def do_request(driver, cfg: Config, spec: ReqSpec, results: list):
     t_rel = time.perf_counter() - cfg.t0
     t_start = time.perf_counter()
     try:
         headers = spec.headers
-        need_ua = cfg.ua_pool and not _has_ua(spec.headers)
-        need_accept = cfg.accept_pool and not any(k.lower() == "accept" for k in spec.headers)
-        if need_ua or need_accept:
-            headers = dict(spec.headers)
-            if need_ua:
-                headers["User-Agent"] = random.choice(cfg.ua_pool)
-            if need_accept:
-                for k, v in random.choice(cfg.accept_pool).items():
-                    if not any(h.lower() == k.lower() for h in headers):
-                        headers[k] = v
-        r = await client.request(
-            spec.method, spec.url,
-            headers=headers or None,
-            content=spec.body,
-        )
+        # Il motore browser invia gli header nativi coerenti di Chromium: non li tocchiamo.
+        if cfg.engine != "browser":
+            ua = random.choice(cfg.ua_pool) if (cfg.ua_pool and not _has_ua(spec.headers)) else None
+            set_accept = cfg.accept_pool and not any(k.lower() == "accept" for k in spec.headers)
+            if ua or set_accept:
+                headers = dict(spec.headers)
+                if ua:
+                    headers["User-Agent"] = ua
+                if set_accept:
+                    ref_ua = ua
+                    if ref_ua is None:
+                        for k, v in spec.headers.items():
+                            if k.lower() == "user-agent":
+                                ref_ua = v
+                                break
+                    for k, v in accept_for_ua(ref_ua or "", cfg.accept_pool).items():
+                        if not any(h.lower() == k.lower() for h in headers):
+                            headers[k] = v
+        status, nbytes = await driver.fetch(spec, headers)
         lat = (time.perf_counter() - t_start) * 1000.0
-        results.append(Result(t_rel, lat, r.status_code, None, len(r.content), spec.label))
+        results.append(Result(t_rel, lat, status, None, nbytes, spec.label))
     except Exception as exc:  # noqa: BLE001 - classifichiamo ogni errore
         lat = (time.perf_counter() - t_start) * 1000.0
         results.append(Result(t_rel, lat, None, type(exc).__name__, 0, spec.label))
 
 
-async def count_worker(client, cfg, budget, results, picker):
+async def count_worker(driver, cfg, budget, results, picker):
     while budget.take():
-        await do_request(client, cfg, picker(), results)
+        await do_request(driver, cfg, picker(), results)
 
 
-async def engine_closed(client, cfg: Config, results: list, picker):
+async def engine_closed(driver, cfg: Config, results: list, picker):
     dur = total_duration(cfg.stages)
     stop_at = cfg.t0 + dur
     max_c = max(s.target for s in cfg.stages)
@@ -281,7 +434,7 @@ async def engine_closed(client, cfg: Config, results: list, picker):
     async def gated(idx):
         while time.perf_counter() < stop_at:
             if idx < current[0]:
-                await do_request(client, cfg, picker(), results)
+                await do_request(driver, cfg, picker(), results)
             else:
                 await asyncio.sleep(0.02)
 
@@ -291,7 +444,7 @@ async def engine_closed(client, cfg: Config, results: list, picker):
     ctl.cancel()
 
 
-async def engine_simple(client, cfg: Config, results: list, picker):
+async def engine_simple(driver, cfg: Config, results: list, picker):
     """Closed a stadio singolo con ramp-up opzionale (attivazione sfalsata)."""
     dur = cfg.stages[0].duration
     c = cfg.stages[0].target
@@ -302,12 +455,12 @@ async def engine_simple(client, cfg: Config, results: list, picker):
         if delay > 0:
             await asyncio.sleep(delay)
         while time.perf_counter() < stop_at:
-            await do_request(client, cfg, picker(), results)
+            await do_request(driver, cfg, picker(), results)
 
     await asyncio.gather(*[asyncio.create_task(wk(i * step)) for i in range(c)])
 
 
-async def engine_open(client, cfg: Config, results: list, picker):
+async def engine_open(driver, cfg: Config, results: list, picker):
     dur = total_duration(cfg.stages)
     stop_at = cfg.t0 + dur
     sem = asyncio.Semaphore(cfg.max_inflight)
@@ -315,7 +468,7 @@ async def engine_open(client, cfg: Config, results: list, picker):
 
     async def fire():
         async with sem:
-            await do_request(client, cfg, picker(), results)
+            await do_request(driver, cfg, picker(), results)
 
     dt, carry = 0.05, 0.0
     while True:
@@ -338,16 +491,8 @@ async def engine_open(client, cfg: Config, results: list, picker):
 
 
 async def run(cfg: Config):
-    limits = httpx.Limits(
-        max_connections=cfg.max_inflight if cfg.model == "open" else None,
-        max_keepalive_connections=cfg.max_inflight if cfg.model == "open" else None,
-    )
-    async with httpx.AsyncClient(
-        verify=not cfg.insecure,
-        timeout=cfg.timeout,
-        limits=limits,
-        follow_redirects=cfg.follow_redirects,
-    ) as client:
+    driver = make_driver(cfg)
+    async with driver:
         results: list = []
         picker = make_picker(cfg.specs)
         cfg.t0 = time.perf_counter()
@@ -357,15 +502,15 @@ async def run(cfg: Config):
 
         if cfg.total is not None:
             budget = Budget(cfg.total)
-            workers = [asyncio.create_task(count_worker(client, cfg, budget, results, picker))
+            workers = [asyncio.create_task(count_worker(driver, cfg, budget, results, picker))
                        for _ in range(cfg.concurrency)]
             await asyncio.gather(*workers)
         elif cfg.model == "open":
-            await engine_open(client, cfg, results, picker)
+            await engine_open(driver, cfg, results, picker)
         elif len(cfg.stages) == 1 and cfg.stages[0].start_target is None and cfg.ramp_up > 0:
-            await engine_simple(client, cfg, results, picker)
+            await engine_simple(driver, cfg, results, picker)
         else:
-            await engine_closed(client, cfg, results, picker)
+            await engine_closed(driver, cfg, results, picker)
 
         wall = time.perf_counter() - cfg.t0
         stop_flag.set()
@@ -428,6 +573,7 @@ def summarize(cfg: Config, results: list, wall: float) -> dict:
         "target": cfg.target,
         "method": cfg.specs[0].method if len(cfg.specs) == 1 else "MIXED",
         "model": cfg.model if cfg.total is None else "closed",
+        "engine": cfg.engine,
         "profile": label,
         "peak": peak,
         "stages": len(cfg.stages),
@@ -662,7 +808,8 @@ def print_report(s: dict) -> None:
     print(f"  {BOLD}Fluctus{RESET}  ·  {s['target']}")
     print(CYAN + line + RESET)
     peak_u = "req/s" if s["model"] == "open" else "utenti"
-    print(f"  Profilo               {s['model']} · picco {s['peak']} {peak_u} · {s['stages'] or 1} stadio/i")
+    print(f"  Motore / profilo      {s.get('engine', 'http')} · {s['model']} · "
+          f"picco {s['peak']} {peak_u} · {s['stages'] or 1} stadio/i")
     print(f"  Metodo / endpoint     {s['method']}  ({s['endpoints']})")
     print(f"  Durata reale          {s['wall_seconds']} s")
     print(f"  Richieste totali      {BOLD}{s['requests_total']}{RESET}")
@@ -1014,23 +1161,29 @@ UA_FALLBACK = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
 ]
 
-# Bundle Accept realistici e moderni, ruotati per richiesta insieme agli UA.
+# Accept coerenti con la famiglia di browser dell'UA scelto.
 # Niente Accept-Encoding (lo gestisce httpx, che decomprime da solo) ne'
 # Accept-Charset (obsoleto: i browser non lo inviano piu').
-ACCEPT_PROFILES = [
-    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-     "Accept-Language": "en-US,en;q=0.9"},
-    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-     "Accept-Language": "en-US,en;q=0.5"},
-    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-     "Accept-Language": "en-GB,en;q=0.9"},
-    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-     "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7"},
-    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-     "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8"},
-    {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8"},
+CHROME_ACCEPT = ("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
+                 "image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")
+FIREFOX_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+SAFARI_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+ACCEPT_LANGS = [
+    "en-US,en;q=0.9", "en-GB,en;q=0.9", "en-US,en;q=0.5",
+    "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7", "fr-FR,fr;q=0.9,en;q=0.8", "de-DE,de;q=0.9,en;q=0.8",
 ]
+
+
+def accept_for_ua(ua: str, langs: list) -> dict:
+    """Accept coerente con la famiglia di browser dell'UA; Accept-Language a rotazione."""
+    u = (ua or "").lower()
+    if "firefox" in u:
+        acc = FIREFOX_ACCEPT
+    elif ("safari" in u and "chrome" not in u and "edg/" not in u) or "iphone" in u or "ipad" in u:
+        acc = SAFARI_ACCEPT
+    else:  # chrome, edge, android chrome, default
+        acc = CHROME_ACCEPT
+    return {"Accept": acc, "Accept-Language": random.choice(langs) if langs else "en-US,en;q=0.9"}
 
 # Sorgenti ufficiali (first-party) per le versioni correnti dei browser.
 UA_SRC_CHROME = "https://versionhistory.googleapis.com/v1/chrome/platforms/win/channels/stable/versions"
@@ -1188,6 +1341,9 @@ def execute(cfg: Config, json_path=None, html_path=None, audit_path=None, assume
     except KeyboardInterrupt:
         print("\n  interrotto.")
         return None
+    except Exception as e:  # es. motore non disponibile / avvio browser fallito
+        print(f"  {RED}Errore nel motore '{cfg.engine}': {e}{RESET}")
+        return None
     summary = summarize(cfg, results, wall)
     tl = timeline(results, wall)
     hist = latency_histogram(results)
@@ -1248,6 +1404,46 @@ def _ask_save(cfg, summary, tl, hist):
         print(f"  {GREEN}salvato{RESET} -> {p}")
 
 
+def _playwright_ok() -> bool:
+    try:
+        import importlib
+        importlib.import_module("playwright")
+        return True
+    except Exception:
+        return False
+
+
+def _ensure_browser_engine() -> bool:
+    """True se il motore Browser e' pronto; altrimenti offre l'installazione."""
+    if _playwright_ok():
+        return True
+    print(f"  {YELLOW}Il motore Browser richiede Playwright + Chromium (~150 MB).{RESET}")
+    if not ask("Installare ora? (s/N)", "N").lower().startswith("s"):
+        print(f"  {DIM}Motore Browser non installato: uso l'Intelligente (httpx).{RESET}")
+        return False
+    print(f"  {DIM}Installazione in corso (puo' richiedere qualche minuto)...{RESET}")
+    import subprocess
+    import importlib
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "playwright"], check=True)
+        subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"  {RED}Installazione fallita: {e}{RESET}")
+        return False
+    importlib.invalidate_caches()
+    return _playwright_ok()
+
+
+def _ask_engine() -> str:
+    print(f"  {DIM}motore: 1 Intelligente (httpx) · 2 Raw (socket) · 3 Browser JS{RESET}")
+    engine = {"1": "http", "2": "raw", "3": "browser"}.get(ask("Motore di carico", "1"), "http")
+    if engine == "browser":
+        if not _ensure_browser_engine():
+            return "http"
+        print(f"  {DIM}Browser: pesante, usa concorrenza bassa (5-15).{RESET}")
+    return engine
+
+
 def _ask_profile() -> str:
     print(f"  {DIM}profili: 1 costante · 2 rampa · 3 scalini · 4 spike · 5 soak{RESET}")
     m = {"1": "costante", "2": "rampa", "3": "scalini", "4": "spike", "5": "soak"}
@@ -1269,6 +1465,7 @@ def menu_single():
         if port.strip().isdigit():
             host = sp.hostname or sp.netloc
             url = urlunsplit((sp.scheme, f"{host}:{port.strip()}", sp.path or "/", sp.query, sp.fragment))
+    engine = _ask_engine()
     model = "open" if ask("Modello: (c)oncorrenza o (r)ichieste/sec", "c").lower().startswith("r") else "closed"
     profile = _ask_profile()
     dd = _profile_default_dur(profile)
@@ -1277,11 +1474,15 @@ def menu_single():
     if model == "open":
         peak = float(ask("Picco richieste/secondo", "100") or 100)
     else:
-        peak = int(ask("Picco concorrenza (utenti)", "50") or 50)
-    cfg = _mk_cfg(url, spec, build_profile(profile, model, peak, dur), model)
-    cfg.ua_pool, ua_note = _menu_ua()
-    if ua_note:
-        print(f"  {DIM}{ua_note}{RESET}")
+        dpeak = "8" if engine == "browser" else "50"
+        peak = int(ask("Picco concorrenza (utenti)", dpeak) or dpeak)
+    cfg = _mk_cfg(url, spec, build_profile(profile, model, peak, dur), model, engine=engine)
+    if engine == "browser":
+        print(f"  {DIM}Il browser usa i suoi header nativi coerenti (UA di Chromium).{RESET}")
+    else:
+        cfg.ua_pool, ua_note = _menu_ua()
+        if ua_note:
+            print(f"  {DIM}{ua_note}{RESET}")
     print()
     out = execute(cfg, audit_path=DEFAULT_AUDIT)
     if out:
@@ -1346,6 +1547,11 @@ def menu_info():
     print(f"""
   {BOLD}Fluctus{RESET} v{VERSION} - load tester HTTP asincrono
 
+  {CYAN}Motori di carico{RESET}
+    http    intelligente (httpx): redirect, TLS, cookie — default, il sicuro
+    raw     socket HTTP/1.1 ben formato, zero dipendenze (non segue redirect)
+    browser Chromium headless via Playwright: rende ed esegue il JS (opzionale)
+
   {CYAN}Modelli di carico{RESET}
     closed: N utenti virtuali concorrenti (ognuno invia appena risponde)
     open:   richieste/secondo target (arrival rate), piu' realistico
@@ -1357,7 +1563,7 @@ def menu_info():
   {CYAN}User-Agent / header{RESET}
     rotazione realistica di default (--ua rotate/off/"stringa", --ua-file),
     auto-update pigro da API ufficiali Chrome/Firefox (--ua-update/--no-ua-update),
-    piu' rotazione Accept/Accept-Language (--accept rotate/off)
+    piu' Accept/Accept-Language coerenti con la famiglia dell'UA (--accept rotate/off)
 
   {CYAN}Misura{RESET}
     throughput, latenza p50/p90/p95/p99, status code, errori,
@@ -1404,15 +1610,15 @@ def interactive():
 # --------------------------------------------------------------------------- #
 def _mk_cfg(target, specs, stages, model, total=None, concurrency=10, ramp=0.0,
             timeout=10.0, max_inflight=1000, max_error_rate=None, max_p95=None,
-            insecure=False, follow=True, ua_pool=None, accept_pool=None):
+            insecure=False, follow=True, ua_pool=None, accept_pool=None, engine="http"):
     if stages and total is None:
         concurrency = max([s.target for s in stages if s.target], default=concurrency)
     return Config(
         target=target, specs=specs, stages=stages, model=model, total=total,
         concurrency=concurrency, ramp_up=ramp, timeout=timeout, max_inflight=max_inflight,
         max_error_rate=max_error_rate, max_p95=max_p95, insecure=insecure, follow_redirects=follow,
-        ua_pool=ua_pool or [],
-        accept_pool=(ACCEPT_PROFILES if accept_pool is None else accept_pool),
+        engine=engine, ua_pool=ua_pool or [],
+        accept_pool=(ACCEPT_LANGS if accept_pool is None else accept_pool),
     )
 
 
@@ -1450,6 +1656,8 @@ def parse_args(argv):
     p.add_argument("--no-follow-redirects", action="store_true",
                    help="NON seguire i redirect 3xx (default: li segue fino all'URL finale)")
     p.add_argument("--insecure", action="store_true", help="non verificare il certificato TLS")
+    p.add_argument("--engine", choices=["http", "raw", "browser"], default="http",
+                   help="motore: http (intelligente, default), raw (socket), browser (JS)")
     p.add_argument("-o", "--json", default=None, help="salva il report JSON su file")
     p.add_argument("--html", default=None, help="salva il report HTML su file")
     p.add_argument("--audit", default=DEFAULT_AUDIT, help=f"file audit JSONL (default {DEFAULT_AUDIT})")
@@ -1513,13 +1721,15 @@ def main(argv=None):
                                     auto_update=not args.no_ua_update, force_update=args.ua_update)
     if ua_note:
         print(f"  {DIM}{ua_note}{RESET}")
-    accept_pool = [] if args.accept == "off" else ACCEPT_PROFILES
+    if args.engine == "browser" and not _playwright_ok():
+        sys.exit("Motore browser: installa prima con  pip install playwright && playwright install chromium")
+    accept_pool = [] if args.accept == "off" else ACCEPT_LANGS
     cfg = _mk_cfg(
         target, specs, stages, model, total=total, concurrency=args.concurrency,
         ramp=args.ramp_up, timeout=args.timeout, max_inflight=args.max_inflight,
         max_error_rate=args.max_error_rate, max_p95=args.max_p95,
         insecure=args.insecure, follow=not args.no_follow_redirects, ua_pool=ua_pool,
-        accept_pool=accept_pool,
+        accept_pool=accept_pool, engine=args.engine,
     )
 
     audit_path = None if args.no_audit else args.audit
