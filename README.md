@@ -24,6 +24,8 @@ e report HTML/JSON autoconsistenti.
   (richieste/secondo target, arrival-rate) — più realistico sotto saturazione.
 - **Profili di carico**: costante, rampa, scalini, spike, soak — preset pronti su
   un URL, più stadi liberi `livello + durata` definiti nello scenario.
+- **Motori di carico intercambiabili**: `http` (intelligente, default), `raw`
+  (socket, zero dipendenze), `browser` (Chromium headless via Playwright, opzionale).
 - **User-Agent e header realistici**: rotazione di default di UA (pool curato,
   auto-aggiornato dalle API ufficiali Chrome/Firefox, offline-safe) e dei bundle
   `Accept`/`Accept-Language`. UA fissi o da file quando servono.
@@ -72,6 +74,9 @@ python3 fluctus.py https://tuosito.it/ --profile spike -c 100 -d 60
 # rotazione User-Agent realistica (default) con aggiornamento forzato del pool
 python3 fluctus.py https://tuosito.it/ --ua-update -d 30
 
+# motore raw (socket) invece di httpx
+python3 fluctus.py http://127.0.0.1:8080/ --engine raw -c 50 -d 30
+
 # numero fisso di richieste
 python3 fluctus.py https://tuosito.it/ -n 5000 -c 40
 
@@ -86,6 +91,21 @@ Elenco completo con `python3 fluctus.py --help`.
 
 I redirect 3xx vengono **seguiti di default** fino all'URL finale, così misuri la
 pagina vera e non il rimbalzo. Per fermarti al 3xx grezzo usa `--no-follow-redirects`.
+
+## Motori di carico
+
+Il modo in cui Fluctus genera il carico è un **motore intercambiabile**; profili,
+dashboard e report restano uguali per tutti. Scegli con `--engine` (o dal menu).
+
+| Motore | Cosa fa | Quando |
+|--------|---------|--------|
+| `http` (default) | client HTTP completo (httpx): redirect, TLS, cookie, decompressione | throughput/latenza del server — il sicuro |
+| `raw` | HTTP/1.1 ben formato su socket asyncio, zero dipendenze | controllo fine di byte e connessione (non segue redirect) |
+| `browser` | Chromium headless via Playwright: rende ed esegue il JS | realismo utente (JS, sotto-risorse); pesante, concorrenza bassa |
+
+Il motore **browser** è opzionale: dal menu, scegliendolo, Fluctus propone di
+installare Playwright + Chromium; da CLI serve `pip install playwright && playwright
+install chromium`. Usa concorrenza bassa (5–15): non regge centinaia di browser.
 
 ## Modelli di carico
 
@@ -126,11 +146,16 @@ Firefox**; la cache sta in `~/.fluctus/useragents.json`. È offline-safe: senza 
 usa la cache o il pool integrato e te lo segnala. Disattivi tutto con `--no-ua-update`;
 puoi puntare a una lista tua con `--ua-source URL`.
 
-Insieme agli UA, Fluctus ruota anche bundle realistici di **`Accept` e
-`Accept-Language`** (vari browser e locale: en, it, fr, de). Si disattiva con
-`--accept off`. Non tocca `Accept-Encoding` (lo gestisce httpx, che decomprime da
-sé) né `Accept-Charset` (obsoleto). Un header già presente in un endpoint dello
-scenario ha sempre la precedenza.
+Insieme agli UA, Fluctus imposta `Accept`/`Accept-Language` **coerenti con la
+famiglia di browser dell'UA scelto**: un UA Chrome prende l'Accept di Chrome, uno
+Firefox quello di Firefox, Safari il suo (il locale ruota tra en, it, fr, de).
+Si disattiva con `--accept off`. Non tocca `Accept-Encoding` (lo gestisce httpx) né
+`Accept-Charset` (obsoleto). Un header già presente in un endpoint dello scenario
+ha la precedenza.
+
+Il motore **browser** non usa questa rotazione: Chromium invia già i suoi header
+reali e coerenti (UA, client hints, TLS), e falsarne solo uno li renderebbe
+incoerenti.
 
 ## Scenari e stadi
 
