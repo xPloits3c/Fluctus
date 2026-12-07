@@ -36,14 +36,14 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 try:
     import httpx
 except ImportError:
     sys.exit("Manca la dipendenza 'httpx'. Installa con:  pip install httpx")
 
-VERSION = "1.6"
+VERSION = "1.7"
 DEFAULT_AUDIT = "fluctus_audit.jsonl"
 
 # --------------------------------------------------------------------------- #
@@ -1263,6 +1263,12 @@ def menu_single():
         return
     if "://" not in url:
         url = "http://" + url
+    sp = urlsplit(url)
+    if sp.port is None:
+        port = ask("Porta (vuoto = default 80/443)", "")
+        if port.strip().isdigit():
+            host = sp.hostname or sp.netloc
+            url = urlunsplit((sp.scheme, f"{host}:{port.strip()}", sp.path or "/", sp.query, sp.fragment))
     model = "open" if ask("Modello: (c)oncorrenza o (r)ichieste/sec", "c").lower().startswith("r") else "closed"
     profile = _ask_profile()
     dd = _profile_default_dur(profile)
